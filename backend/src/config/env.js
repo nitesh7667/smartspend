@@ -22,6 +22,14 @@ const envSchema = z.object({
   REFRESH_TOKEN_DAYS: z.coerce.number().int().positive().max(90).default(7),
   REFRESH_REMEMBER_ME_DAYS: z.coerce.number().int().positive().max(180).default(30),
   COOKIE_DOMAIN: z.string().trim().optional().default(""),
+  COOKIE_SAME_SITE: z.preprocess(
+    (val) => {
+      if (typeof val !== "string") return undefined;
+      const trimmed = val.trim().toLowerCase();
+      return trimmed === "" ? undefined : trimmed;
+    },
+    z.enum(["lax", "strict", "none"]).optional()
+  ),
 
   GOOGLE_CLIENT_ID: z.string().trim().optional().default(""),
   GOOGLE_CLIENT_SECRET: z.string().trim().optional().default(""),
@@ -75,15 +83,38 @@ if (data.NODE_ENV === "production") {
 const ephemeralAccessSecret = crypto.randomBytes(32).toString("hex");
 const ephemeralRefreshSecret = crypto.randomBytes(32).toString("hex");
 
+export function resolveCookiePolicy({ nodeEnv = "development", cookieSameSite } = {}) {
+  const normalized =
+    typeof cookieSameSite === "string" ? cookieSameSite.trim().toLowerCase() : "";
+  const sameSite = ["lax", "strict", "none"].includes(normalized) ? normalized : "lax";
+  // Browsers reject SameSite=None without Secure=true; always enforce Secure=true for SameSite=None.
+  const secure = sameSite === "none" ? true : nodeEnv === "production";
+  return { sameSite, secure };
+}
+
+export function parseCorsOrigins(frontendUrl, rawCorsOrigins = "") {
+  const candidates = [
+    frontendUrl,
+    ...String(rawCorsOrigins || "")
+      .split(",")
+      .map((o) => o.trim()),
+  ];
+
+  const normalized = candidates
+    .map((o) => String(o || "").trim().replace(/\/+$/, ""))
+    .filter((o) => Boolean(o) && o !== "*");
+
+  return [...new Set(normalized)];
+}
+
 const normalizedFrontendUrl = data.FRONTEND_URL.replace(/\/+$/, "");
 const normalizedBackendUrl = data.BACKEND_URL.replace(/\/+$/, "");
 
-const corsOrigins = [
-  normalizedFrontendUrl,
-  ...data.CORS_ORIGINS.split(",")
-    .map((o) => o.trim().replace(/\/+$/, ""))
-    .filter(Boolean),
-];
+const corsOrigins = parseCorsOrigins(normalizedFrontendUrl, data.CORS_ORIGINS);
+const cookiePolicy = resolveCookiePolicy({
+  nodeEnv: data.NODE_ENV,
+  cookieSameSite: data.COOKIE_SAME_SITE,
+});
 
 const resolvedUploadDir = path.isAbsolute(data.UPLOAD_DIR)
   ? data.UPLOAD_DIR
@@ -95,7 +126,7 @@ export const env = {
   backendRoot: BACKEND_ROOT,
   backendUrl: normalizedBackendUrl,
   frontendUrl: normalizedFrontendUrl,
-  corsOrigins: [...new Set(corsOrigins)],
+  corsOrigins,
   auth: {
     jwtAccessSecret: data.JWT_ACCESS_SECRET || ephemeralAccessSecret,
     jwtRefreshSecret: data.JWT_REFRESH_SECRET || ephemeralRefreshSecret,
@@ -103,7 +134,8 @@ export const env = {
     refreshTokenDays: data.REFRESH_TOKEN_DAYS,
     refreshRememberMeDays: data.REFRESH_REMEMBER_ME_DAYS,
     cookieDomain: data.COOKIE_DOMAIN || undefined,
-    isCookieSecure: data.NODE_ENV === "production",
+    cookieSameSite: cookiePolicy.sameSite,
+    isCookieSecure: cookiePolicy.secure,
     oauthStateSecret:
       crypto
         .createHmac("sha256", data.JWT_REFRESH_SECRET || ephemeralRefreshSecret)

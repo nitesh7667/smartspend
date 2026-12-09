@@ -12,6 +12,7 @@ import {
   apiRequest,
   buildQueryString,
   extractDashboardAnalyticsParams,
+  resolveApiUrl,
   setApiAuthHeaderProvider,
 } from "../src/api/client.js";
 
@@ -108,4 +109,29 @@ test("apiRequest unwraps data envelopes, applies auth extension headers, and par
     globalThis.fetch = originalFetch;
     setApiAuthHeaderProvider(() => ({}));
   }
+});
+
+test("resolveApiUrl preserves relative paths when base is empty and normalizes trailing slashes or /api", () => {
+  assert.equal(resolveApiUrl("/api/auth/refresh"), "/api/auth/refresh");
+  assert.equal(resolveApiUrl("/api/auth/refresh", ""), "/api/auth/refresh");
+  assert.equal(
+    resolveApiUrl("/api/auth/refresh", "https://smartspend-1-3i4t.onrender.com"),
+    "https://smartspend-1-3i4t.onrender.com/api/auth/refresh"
+  );
+  assert.equal(
+    resolveApiUrl("/api/auth/providers", "https://smartspend-1-3i4t.onrender.com/"),
+    "https://smartspend-1-3i4t.onrender.com/api/auth/providers"
+  );
+  assert.equal(
+    resolveApiUrl("/api/auth/register", "https://smartspend-1-3i4t.onrender.com/api"),
+    "https://smartspend-1-3i4t.onrender.com/api/auth/register"
+  );
+  assert.equal(
+    resolveApiUrl("/api/transactions/export?format=csv", "https://smartspend-1-3i4t.onrender.com/api/"),
+    "https://smartspend-1-3i4t.onrender.com/api/transactions/export?format=csv"
+  );
+  assert.equal(
+    resolveApiUrl("https://other.example/custom", "https://smartspend-1-3i4t.onrender.com"),
+    "https://other.example/custom"
+  );
 });

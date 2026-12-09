@@ -19,11 +19,22 @@ import { isEmailInfrastructureConfigured } from "../services/email.service.js";
 export const REFRESH_COOKIE_NAME = "smartspend_refresh";
 export const OAUTH_STATE_COOKIE_NAME = "smartspend_oauth_state";
 
+export function getRefreshCookieSecurity(authConfig = env.auth) {
+  const normalized =
+    typeof authConfig?.cookieSameSite === "string"
+      ? authConfig.cookieSameSite.trim().toLowerCase()
+      : "lax";
+  const sameSite = ["lax", "strict", "none"].includes(normalized) ? normalized : "lax";
+  const secure = sameSite === "none" ? true : Boolean(authConfig?.isCookieSecure);
+  return { sameSite, secure };
+}
+
 function getRefreshCookieOptions(expiresAt) {
+  const { sameSite, secure } = getRefreshCookieSecurity();
   return {
     httpOnly: true,
-    secure: env.auth.isCookieSecure,
-    sameSite: "lax",
+    secure,
+    sameSite,
     path: "/api/auth",
     expires: expiresAt,
     ...(env.auth.cookieDomain ? { domain: env.auth.cookieDomain } : {}),
@@ -31,10 +42,11 @@ function getRefreshCookieOptions(expiresAt) {
 }
 
 function getClearRefreshCookieOptions() {
+  const { sameSite, secure } = getRefreshCookieSecurity();
   return {
     httpOnly: true,
-    secure: env.auth.isCookieSecure,
-    sameSite: "lax",
+    secure,
+    sameSite,
     path: "/api/auth",
     ...(env.auth.cookieDomain ? { domain: env.auth.cookieDomain } : {}),
   };

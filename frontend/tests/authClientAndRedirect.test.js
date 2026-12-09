@@ -133,6 +133,69 @@ test("client does not retry infinitely when refresh fails or on /api/auth/login"
     );
     assert.equal(refreshCount, 0);
     assert.equal(expiredCount, 0);
+
+    // Non-refreshable auth login endpoint with full origin URL also skips refresh
+    await assert.rejects(() =>
+      apiRequest("https://smartspend-1-3i4t.onrender.com/api/auth/login", {
+        method: "POST",
+        body: { email: "a@b.com", password: "bad" },
+      })
+    );
+    assert.equal(refreshCount, 0);
+    assert.equal(expiredCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearApiRefreshLock();
+    setApiAuthHeaderProvider(() => ({}));
+    setApiAuthLifecycle({});
+  }
+});
+
+test("apiDownload preserves credentials: include and retries once after single-flight 401 refresh", async () => {
+  const originalFetch = globalThis.fetch;
+  let currentToken = "expired-export-token";
+  let refreshCalls = 0;
+  let fetchCalls = 0;
+
+  try {
+    setApiAuthHeaderProvider(() => ({ Authorization: `Bearer ${currentToken}` }));
+    setApiAuthLifecycle({
+      refreshAccessToken: async () => {
+        refreshCalls += 1;
+        currentToken = "fresh-export-token";
+        return currentToken;
+      },
+      onSessionExpired: async () => {
+        throw new Error("Should not expire when refresh succeeds");
+      },
+    });
+
+    globalThis.fetch = async (url, opts) => {
+      fetchCalls += 1;
+      assert.equal(url, "/api/transactions/export?format=csv");
+      assert.equal(opts.credentials, "include");
+      if (opts.headers.Authorization === "Bearer expired-export-token") {
+        return new Response(JSON.stringify({ success: false, error: { code: "TOKEN_EXPIRED" } }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      assert.equal(opts.headers.Authorization, "Bearer fresh-export-token");
+      return new Response("id,amount\n1,100.00", {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv",
+          "Content-Disposition": 'attachment; filename="export.csv"',
+          "X-Export-Row-Count": "1",
+        },
+      });
+    };
+
+    const result = await apiDownload("/api/transactions/export?format=csv");
+    assert.equal(refreshCalls, 1);
+    assert.equal(fetchCalls, 2);
+    assert.equal(result.filename, "export.csv");
+    assert.equal(result.rowCount, "1");
   } finally {
     globalThis.fetch = originalFetch;
     clearApiRefreshLock();

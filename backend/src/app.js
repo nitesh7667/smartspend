@@ -24,7 +24,7 @@ app.use(
     origin(origin, callback) {
       if (!origin) return callback(null, true);
       const normalizedOrigin = origin.replace(/\/+$/, "");
-      if (env.corsOrigins.includes(normalizedOrigin)) {
+      if (normalizedOrigin !== "*" && env.corsOrigins.includes(normalizedOrigin)) {
         return callback(null, true);
       }
       return callback(new AppError(403, "CORS_ORIGIN_DENIED", "Origin is not allowed by CORS policy."));

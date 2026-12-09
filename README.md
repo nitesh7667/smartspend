@@ -120,7 +120,18 @@ cd c:\Users\nites\Desktop\smartSpend\smartspend\frontend
 npm run dev
 ```
 
-Open `http://localhost:5173` in your browser. Vite proxies `/api/*` requests to `http://localhost:5000` (override with `$env:API_PROXY_TARGET` if running the backend on another port).
+Open `http://localhost:5173` in your browser. By default (when `VITE_API_BASE_URL` is unset), Vite proxies `/api/*` requests to `http://localhost:5000` (override with `$env:API_PROXY_TARGET` if running the backend on another port).
+
+### Connecting Local or Vercel Frontend to the Render Backend
+
+1. **Frontend (`frontend/.env.local` for local dev, or Vercel project env vars):**
+   Set `VITE_API_BASE_URL` to the backend origin without a trailing `/api`:
+   ```env
+   VITE_API_BASE_URL=https://smartspend-1-3i4t.onrender.com
+   ```
+2. **Backend Render environment variables:**
+   - **`CORS_ORIGINS`**: Must list exact allowed origins (no `*` wildcard) with credentials enabled — include `http://localhost:5173` for local frontend testing, and **also add your future Vercel frontend origin** (e.g., `http://localhost:5173,https://your-app.vercel.app`) once deployed.
+   - **`COOKIE_SAME_SITE`**: Set `COOKIE_SAME_SITE=none` on Render so cross-origin `smartspend_refresh` HttpOnly cookies work over HTTPS (enforces `Secure=true`; local HTTP development defaults to `COOKIE_SAME_SITE=lax`).
 
 ---
 

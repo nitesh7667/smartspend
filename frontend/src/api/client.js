@@ -38,8 +38,34 @@ export function clearApiRefreshLock() {
   inFlightRefreshPromise = null;
 }
 
+function getConfiguredApiBaseUrl() {
+  const raw = import.meta.env ? import.meta.env.VITE_API_BASE_URL : "";
+  if (!raw || typeof raw !== "string") return "";
+  return raw.trim().replace(/\/+$/, "").replace(/\/api$/i, "");
+}
+
+export function resolveApiUrl(path, baseUrlOverride = undefined) {
+  const rawPath = String(path || "");
+  if (/^https?:\/\//i.test(rawPath)) {
+    return rawPath;
+  }
+  const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+  const rawBase =
+    baseUrlOverride !== undefined ? String(baseUrlOverride || "") : getConfiguredApiBaseUrl();
+  const cleanBase = rawBase.trim().replace(/\/+$/, "").replace(/\/api$/i, "");
+  return cleanBase ? `${cleanBase}${normalizedPath}` : normalizedPath;
+}
+
 function isRefreshEligiblePath(requestPath) {
-  const cleanPath = String(requestPath || "").split("?")[0];
+  const raw = String(requestPath || "").split("?")[0];
+  let cleanPath = raw;
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      cleanPath = new URL(raw).pathname;
+    } catch {
+      cleanPath = raw;
+    }
+  }
   return !NON_REFRESHABLE_AUTH_PATHS.has(cleanPath);
 }
 
@@ -100,7 +126,8 @@ async function parseErrorResponse(response) {
 }
 
 async function executeFetchWithRefreshRetry(requestPath, buildFetchInit, { skipAuthRefresh = false } = {}) {
-  let response = await fetch(requestPath, buildFetchInit(null));
+  const targetUrl = resolveApiUrl(requestPath);
+  let response = await fetch(targetUrl, buildFetchInit(null));
 
   if (
     response.status === 401 &&
@@ -111,7 +138,7 @@ async function executeFetchWithRefreshRetry(requestPath, buildFetchInit, { skipA
     try {
       const freshAccessToken = await runSingleFlightRefresh();
       if (freshAccessToken) {
-        response = await fetch(requestPath, buildFetchInit(freshAccessToken));
+        response = await fetch(targetUrl, buildFetchInit(freshAccessToken));
         if (response.status !== 401) {
           return response;
         }

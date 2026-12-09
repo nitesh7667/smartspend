@@ -1,5 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { parseCorsOrigins, resolveCookiePolicy } from "../src/config/env.js";
+import { getRefreshCookieSecurity } from "../src/controllers/auth.controller.js";
 import {
   generateOpaqueToken,
   generatePkcePair,
@@ -68,5 +70,40 @@ describe("Phase B Unit Tests: Auth Crypto, Argon2id, JWT & PKCE", () => {
     assert.notEqual(t1, t2);
     assert.equal(sha256Hex(t1).length, 64);
     assert.equal(sha256Hex(t1), sha256Hex(t1));
+  });
+
+  it("enforces cookie SameSite/Secure policy and exact-origin CORS parsing without wildcards", () => {
+    // Local HTTP development defaults
+    assert.deepEqual(resolveCookiePolicy({ nodeEnv: "development" }), {
+      sameSite: "lax",
+      secure: false,
+    });
+    // Production default
+    assert.deepEqual(resolveCookiePolicy({ nodeEnv: "production" }), {
+      sameSite: "lax",
+      secure: true,
+    });
+    // Cross-origin SameSite=None always enforces Secure=true (even in non-production)
+    assert.deepEqual(resolveCookiePolicy({ nodeEnv: "production", cookieSameSite: "none" }), {
+      sameSite: "none",
+      secure: true,
+    });
+    assert.deepEqual(resolveCookiePolicy({ nodeEnv: "development", cookieSameSite: "NONE" }), {
+      sameSite: "none",
+      secure: true,
+    });
+    assert.deepEqual(getRefreshCookieSecurity({ cookieSameSite: "none", isCookieSecure: false }), {
+      sameSite: "none",
+      secure: true,
+    });
+
+    // CORS origin parsing normalizes trailing slashes, deduplicates, and rejects wildcard "*"
+    assert.deepEqual(
+      parseCorsOrigins(
+        "http://localhost:5173/",
+        "*, https://smartspend.vercel.app/, http://localhost:5173 , *"
+      ),
+      ["http://localhost:5173", "https://smartspend.vercel.app"]
+    );
   });
 });

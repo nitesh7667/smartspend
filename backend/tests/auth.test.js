@@ -607,4 +607,88 @@ describe("Phase B Integration Tests: Email Auth, Refresh Rotation, Reuse Detecti
       env.googleOAuth.isConfigured = origConfigured;
     }
   });
+
+  it("enforces exact-origin CORS with credentials and emits configurable SameSite/Secure refresh cookies", async () => {
+    // 1. Allowed exact origin receives ACAO + ACAC: true (including preflight OPTIONS)
+    const allowedRes = await request(app)
+      .get("/api/auth/providers")
+      .set("Origin", "http://localhost:5173");
+    assert.equal(allowedRes.status, 200);
+    assert.equal(allowedRes.headers["access-control-allow-origin"], "http://localhost:5173");
+    assert.equal(allowedRes.headers["access-control-allow-credentials"], "true");
+
+    const preflightRes = await request(app)
+      .options("/api/auth/refresh")
+      .set("Origin", "http://localhost:5173")
+      .set("Access-Control-Request-Method", "POST");
+    assert.equal(preflightRes.status, 204);
+    assert.equal(preflightRes.headers["access-control-allow-origin"], "http://localhost:5173");
+    assert.equal(preflightRes.headers["access-control-allow-credentials"], "true");
+
+    // 2. Disallowed origin and wildcard origin are strictly rejected (never "*")
+    const deniedRes = await request(app)
+      .get("/api/auth/providers")
+      .set("Origin", "https://evil.example");
+    assert.equal(deniedRes.status, 403);
+    assert.equal(deniedRes.body.error.code, "CORS_ORIGIN_DENIED");
+    assert.equal(deniedRes.headers["access-control-allow-origin"], undefined);
+
+    const wildcardRes = await request(app)
+      .get("/api/auth/providers")
+      .set("Origin", "*");
+    assert.equal(wildcardRes.status, 403);
+    assert.equal(wildcardRes.headers["access-control-allow-origin"], undefined);
+
+    // 3. Default cookie attributes in local HTTP dev/test: HttpOnly, SameSite=Lax, no Secure
+    const email = `cookie-check-${runTag}@example.com`;
+    const regRes = await request(app).post("/api/auth/register").send({
+      name: "Cookie Tester",
+      email,
+      password: "CookiePass#2026!",
+    });
+    assert.equal(regRes.status, 201);
+    createdUserIds.add(regRes.body.data.user.id);
+
+    const defaultCookieHeader = (regRes.headers["set-cookie"] || []).find((c) =>
+      c.startsWith("smartspend_refresh=")
+    );
+    assert.ok(defaultCookieHeader);
+    assert.match(defaultCookieHeader, /HttpOnly/i);
+    assert.match(defaultCookieHeader, /SameSite=Lax/i);
+    assert.match(defaultCookieHeader, /Path=\/api\/auth/i);
+    assert.doesNotMatch(defaultCookieHeader, /;\s*Secure\b/i);
+
+    // 4. Cross-origin COOKIE_SAME_SITE=none enforces SameSite=None AND Secure=true
+    const origSameSite = env.auth.cookieSameSite;
+    const origSecure = env.auth.isCookieSecure;
+    env.auth.cookieSameSite = "none";
+    env.auth.isCookieSecure = false; // Verify controller still enforces Secure=true when SameSite=None
+
+    try {
+      const loginRes = await request(app).post("/api/auth/login").send({
+        email,
+        password: "CookiePass#2026!",
+      });
+      assert.equal(loginRes.status, 200);
+      const crossSiteCookie = (loginRes.headers["set-cookie"] || []).find((c) =>
+        c.startsWith("smartspend_refresh=")
+      );
+      assert.ok(crossSiteCookie);
+      assert.match(crossSiteCookie, /HttpOnly/i);
+      assert.match(crossSiteCookie, /SameSite=None/i);
+      assert.match(crossSiteCookie, /;\s*Secure\b/i);
+
+      const logoutRes = await request(app).post("/api/auth/logout").send({});
+      assert.equal(logoutRes.status, 200);
+      const clearCookie = (logoutRes.headers["set-cookie"] || []).find((c) =>
+        c.startsWith("smartspend_refresh=")
+      );
+      assert.ok(clearCookie);
+      assert.match(clearCookie, /SameSite=None/i);
+      assert.match(clearCookie, /;\s*Secure\b/i);
+    } finally {
+      env.auth.cookieSameSite = origSameSite;
+      env.auth.isCookieSecure = origSecure;
+    }
+  });
 });
