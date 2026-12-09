@@ -15,7 +15,10 @@ import {
   computeDedupeFingerprint,
   generateReconciliationProposals,
 } from "../src/services/reconciliationEngine.js";
-import { confirmReconciliationMatch } from "../src/services/reconciliation.service.js";
+import {
+  confirmReconciliationMatch,
+  runReconciliation,
+} from "../src/services/reconciliation.service.js";
 
 const runTag = crypto.randomUUID();
 const shortTag = runTag.slice(0, 8);
@@ -691,5 +694,481 @@ describe("Phase 7: PostgreSQL Reconciliation Integration Tests", () => {
 
     const mFreshAfter = await prisma.reconciliationMatch.findUnique({ where: { id: mFresh.id } });
     assert.equal(mFreshAfter.status, "SUGGESTED");
+  });
+
+  it("handles large reconciliation batches (> 500 txns) with duplicates, transfers, full/partial refunds, exact audit snapshots, tenant isolation, and idempotency", async () => {
+    const bulkUser = await registerTestUser(`recon-bulk-${shortTag}`);
+    const otherUser = await registerTestUser(`recon-iso-${shortTag}`);
+    const bulkApi = createLazyAuthClient(app, () => bulkUser.accessToken);
+    const bulkTxnIds = [];
+
+    try {
+      const bankA = await prisma.account.create({
+        data: { userId: bulkUser.userId, name: `Bulk Bank A ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "INR" },
+      });
+      const bankB = await prisma.account.create({
+        data: { userId: bulkUser.userId, name: `Bulk Bank B ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "INR" },
+      });
+      const ccAcct = await prisma.account.create({
+        data: { userId: bulkUser.userId, name: `Bulk Card ${shortTag}`, accountType: "CREDIT_CARD", currency: "INR" },
+      });
+
+      const batch = await prisma.importBatch.create({
+        data: { userId: bulkUser.userId, label: `Bulk Recon Batch ${shortTag}`, status: "PREVIEW_READY", totalFiles: 4, processedFiles: 4 },
+      });
+
+      const [stmtBankA, stmtBankB, stmtCard, stmtBankADup] = await Promise.all([
+        prisma.statement.create({
+          data: {
+            userId: bulkUser.userId,
+            importBatchId: batch.id,
+            accountId: bankA.id,
+            originalFileName: `bulk-a-${shortTag}.csv`,
+            storedFilePath: `uploads/bulk-a-${shortTag}.csv`,
+            fileHash: crypto.createHash("sha256").update(`bulk-a-${runTag}`).digest("hex"),
+            fileSizeBytes: 1024,
+            mimeType: "text/csv",
+            fileFormat: "CSV",
+            statementType: "BANK_STATEMENT",
+            status: "PREVIEW_READY",
+          },
+        }),
+        prisma.statement.create({
+          data: {
+            userId: bulkUser.userId,
+            importBatchId: batch.id,
+            accountId: bankB.id,
+            originalFileName: `bulk-b-${shortTag}.csv`,
+            storedFilePath: `uploads/bulk-b-${shortTag}.csv`,
+            fileHash: crypto.createHash("sha256").update(`bulk-b-${runTag}`).digest("hex"),
+            fileSizeBytes: 1024,
+            mimeType: "text/csv",
+            fileFormat: "CSV",
+            statementType: "BANK_STATEMENT",
+            status: "PREVIEW_READY",
+          },
+        }),
+        prisma.statement.create({
+          data: {
+            userId: bulkUser.userId,
+            importBatchId: batch.id,
+            accountId: ccAcct.id,
+            originalFileName: `bulk-cc-${shortTag}.csv`,
+            storedFilePath: `uploads/bulk-cc-${shortTag}.csv`,
+            fileHash: crypto.createHash("sha256").update(`bulk-cc-${runTag}`).digest("hex"),
+            fileSizeBytes: 1024,
+            mimeType: "text/csv",
+            fileFormat: "CSV",
+            statementType: "CREDIT_CARD_STATEMENT",
+            status: "PREVIEW_READY",
+          },
+        }),
+        prisma.statement.create({
+          data: {
+            userId: bulkUser.userId,
+            importBatchId: batch.id,
+            accountId: bankA.id,
+            originalFileName: `bulk-a-dup-${shortTag}.csv`,
+            storedFilePath: `uploads/bulk-a-dup-${shortTag}.csv`,
+            fileHash: crypto.createHash("sha256").update(`bulk-a-dup-${runTag}`).digest("hex"),
+            fileSizeBytes: 1024,
+            mimeType: "text/csv",
+            fileFormat: "CSV",
+            statementType: "BANK_STATEMENT",
+            status: "PREVIEW_READY",
+          },
+        }),
+      ]);
+
+      // Seed 549 transactions (> BULK_BATCH_SIZE 500) to exercise chunked fingerprint & audit writes
+      const rawRowsData = [];
+      const txnsData = [];
+      const addTxn = ({
+        id = crypto.randomUUID(),
+        statementId,
+        accountId,
+        rowNumber,
+        date = new Date("2026-12-01T00:00:00.000Z"),
+        description,
+        merchant = null,
+        normalizedMerchant = null,
+        amount,
+        direction,
+        currency = "INR",
+        referenceNumber = null,
+        paymentMethod = "bank_account",
+      }) => {
+        const rawRowId = crypto.randomUUID();
+        bulkTxnIds.push(id);
+        rawRowsData.push({
+          id: rawRowId,
+          statementId,
+          rowNumber,
+          pageNumber: 1,
+          sheetName: "",
+          rawData: { description, amount },
+          rawText: description,
+          rowFingerprint: crypto.createHash("sha256").update(`${statementId}-${rowNumber}-${id}`).digest("hex"),
+          parseStatus: "VALID",
+        });
+        txnsData.push({
+          id,
+          userId: bulkUser.userId,
+          accountId,
+          statementId,
+          importBatchId: batch.id,
+          rawRowId,
+          transactionDate: date,
+          description,
+          merchant,
+          normalizedMerchant,
+          amount,
+          signedAmount: direction === "DEBIT" ? `-${amount}` : amount,
+          currency,
+          direction,
+          transactionType: direction,
+          paymentMethod,
+          referenceNumber,
+          reviewStatus: "STAGING",
+        });
+        return id;
+      };
+
+      // 540 distinct baseline debits with unique amounts (10.01..15.40 = 6860.70 total) on stmtBankA
+      for (let i = 1; i <= 540; i += 1) {
+        const day = ((i - 1) % 28) + 1;
+        const dd = String(day).padStart(2, "0");
+        const amt = (10 + i * 0.01).toFixed(4);
+        addTxn({
+          statementId: stmtBankA.id,
+          accountId: bankA.id,
+          rowNumber: i,
+          date: new Date(`2026-11-${dd}T00:00:00.000Z`),
+          description: `BASELINE VENDOR ${i}`,
+          normalizedMerchant: `baseline_vendor_${i}`,
+          amount: amt,
+          direction: "DEBIT",
+        });
+      }
+
+      // 1 null-currency row to ensure nullable dedupeFingerprint is handled safely in bulk unnest
+      const nullCurId = addTxn({
+        statementId: stmtBankA.id,
+        accountId: bankA.id,
+        rowNumber: 541,
+        description: "PENDING CURRENCY ITEM",
+        amount: "25.0000",
+        direction: "DEBIT",
+        currency: null,
+      });
+
+      // Duplicate pair across stmtBankA & stmtBankADup (same bankA account + same UTR) -> 500.00
+      const dupPrimaryId = addTxn({
+        statementId: stmtBankA.id,
+        accountId: bankA.id,
+        rowNumber: 542,
+        date: new Date("2026-12-02T00:00:00.000Z"),
+        description: "DUP CAFE PURCHASE",
+        normalizedMerchant: "dup_cafe",
+        amount: "500.0000",
+        direction: "DEBIT",
+        referenceNumber: "UTRDUP5566",
+      });
+      const dupSecondaryId = addTxn({
+        statementId: stmtBankADup.id,
+        accountId: bankA.id,
+        rowNumber: 1,
+        date: new Date("2026-12-02T00:00:00.000Z"),
+        description: "DUP CAFE PURCHASE",
+        normalizedMerchant: "dup_cafe",
+        amount: "500.0000",
+        direction: "DEBIT",
+        referenceNumber: "UTRDUP5566",
+      });
+
+      // Transfer pair across bankA -> bankB -> 2000.00
+      const trDebId = addTxn({
+        statementId: stmtBankA.id,
+        accountId: bankA.id,
+        rowNumber: 543,
+        date: new Date("2026-12-03T00:00:00.000Z"),
+        description: "NEFT SELF TRANSFER TO B",
+        amount: "2000.0000",
+        direction: "DEBIT",
+        referenceNumber: "UTRTR8899",
+      });
+      const trCredId = addTxn({
+        statementId: stmtBankB.id,
+        accountId: bankB.id,
+        rowNumber: 1,
+        date: new Date("2026-12-03T00:00:00.000Z"),
+        description: "NEFT SELF TRANSFER FROM A",
+        amount: "2000.0000",
+        direction: "CREDIT",
+        referenceNumber: "UTRTR8899",
+      });
+
+      // Full refund pair on ccAcct -> 1200.00
+      const fullPurId = addTxn({
+        statementId: stmtCard.id,
+        accountId: ccAcct.id,
+        rowNumber: 1,
+        date: new Date("2026-12-04T00:00:00.000Z"),
+        description: "FLIPKART FULL ORDER",
+        normalizedMerchant: "flipkart",
+        amount: "1200.0000",
+        direction: "DEBIT",
+        paymentMethod: "credit_card",
+      });
+      const fullRefId = addTxn({
+        statementId: stmtCard.id,
+        accountId: ccAcct.id,
+        rowNumber: 2,
+        date: new Date("2026-12-06T00:00:00.000Z"),
+        description: "FLIPKART FULL REFUND",
+        normalizedMerchant: "flipkart",
+        amount: "1200.0000",
+        direction: "CREDIT",
+        paymentMethod: "credit_card",
+      });
+
+      // Partial refund pair on ccAcct -> purchase 1500.00, refund 600.00 (SUGGESTED)
+      const partPurId = addTxn({
+        statementId: stmtCard.id,
+        accountId: ccAcct.id,
+        rowNumber: 3,
+        date: new Date("2026-12-05T00:00:00.000Z"),
+        description: "MYNTRA PARTIAL ORDER",
+        normalizedMerchant: "myntra",
+        amount: "1500.0000",
+        direction: "DEBIT",
+        paymentMethod: "credit_card",
+      });
+      const partRefId = addTxn({
+        statementId: stmtCard.id,
+        accountId: ccAcct.id,
+        rowNumber: 4,
+        date: new Date("2026-12-07T00:00:00.000Z"),
+        description: "MYNTRA PARTIAL REFUND",
+        normalizedMerchant: "myntra",
+        amount: "600.0000",
+        direction: "CREDIT",
+        paymentMethod: "credit_card",
+      });
+
+      await prisma.rawExtractedRow.createMany({ data: rawRowsData });
+      await prisma.transaction.createMany({ data: txnsData });
+
+      // Seed another tenant's matching pair to verify strict tenant isolation
+      const otherBatch = await prisma.importBatch.create({
+        data: { userId: otherUser.userId, label: "Other Tenant Batch", status: "PREVIEW_READY", totalFiles: 1, processedFiles: 1 },
+      });
+      const otherStmt = await prisma.statement.create({
+        data: {
+          userId: otherUser.userId,
+          importBatchId: otherBatch.id,
+          originalFileName: `other-${shortTag}.csv`,
+          storedFilePath: `uploads/other-${shortTag}.csv`,
+          fileHash: crypto.createHash("sha256").update(`other-${runTag}`).digest("hex"),
+          fileSizeBytes: 512,
+          mimeType: "text/csv",
+          fileFormat: "CSV",
+          statementType: "BANK_STATEMENT",
+          status: "PREVIEW_READY",
+        },
+      });
+      const otherRawId = crypto.randomUUID();
+      await prisma.rawExtractedRow.create({
+        data: {
+          id: otherRawId,
+          statementId: otherStmt.id,
+          rowNumber: 1,
+          rawData: {},
+          rowFingerprint: crypto.createHash("sha256").update(`other-r-${runTag}`).digest("hex"),
+          parseStatus: "VALID",
+        },
+      });
+      const otherTxn = await prisma.transaction.create({
+        data: {
+          userId: otherUser.userId,
+          statementId: otherStmt.id,
+          importBatchId: otherBatch.id,
+          rawRowId: otherRawId,
+          transactionDate: new Date("2026-12-02T00:00:00.000Z"),
+          description: "DUP CAFE PURCHASE",
+          normalizedMerchant: "dup_cafe",
+          amount: "500.0000",
+          signedAmount: "-500.0000",
+          currency: "INR",
+          direction: "DEBIT",
+          referenceNumber: "UTRDUP5566",
+          reviewStatus: "STAGING",
+        },
+      });
+
+      const startedAt = Date.now();
+      const result = await runReconciliation({ userId: bulkUser.userId, autoConfirm: true });
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs < 4500, `Expected bulk reconciliation well below 5000ms, took ${elapsedMs}ms`);
+
+      assert.equal(result.createdMatches, 4);
+      assert.equal(result.autoConfirmedCount, 3); // Duplicate, Transfer, Full Refund
+      assert.equal(result.suggestedCount, 1); // Partial Refund
+
+      // Verify dedupeFingerprint populated on valid rows and preserved null on null-currency row
+      const nullCurRow = await prisma.transaction.findUnique({ where: { id: nullCurId } });
+      assert.equal(nullCurRow.dedupeFingerprint, null);
+
+      const dbDupPri = await prisma.transaction.findUnique({ where: { id: dupPrimaryId } });
+      const dbDupSec = await prisma.transaction.findUnique({ where: { id: dupSecondaryId } });
+      assert.ok(dbDupPri.dedupeFingerprint && dbDupPri.dedupeFingerprint === dbDupSec.dedupeFingerprint);
+
+      // Duplicate canonical primary stays NONE & in-spend; copy is CONFIRMED_DUPLICATE & excluded
+      const dupStates = [dbDupPri, dbDupSec];
+      const confirmedDup = dupStates.find((t) => t.reconciliationStatus === "CONFIRMED_DUPLICATE");
+      const canonicalDup = dupStates.find((t) => t.reconciliationStatus === "NONE");
+      assert.ok(confirmedDup && canonicalDup);
+      assert.equal(confirmedDup.isExcludedFromSpend, true);
+      assert.equal(canonicalDup.isExcludedFromSpend, false);
+
+      // Transfer & full refund excluded; partial refund stays SUGGESTED & not excluded
+      const [dbTrDeb, dbTrCred, dbFullPur, dbFullRef, dbPartPur, dbPartRef] = await Promise.all([
+        prisma.transaction.findUnique({ where: { id: trDebId } }),
+        prisma.transaction.findUnique({ where: { id: trCredId } }),
+        prisma.transaction.findUnique({ where: { id: fullPurId } }),
+        prisma.transaction.findUnique({ where: { id: fullRefId } }),
+        prisma.transaction.findUnique({ where: { id: partPurId } }),
+        prisma.transaction.findUnique({ where: { id: partRefId } }),
+      ]);
+      assert.equal(dbTrDeb.reconciliationStatus, "CONFIRMED_TRANSFER");
+      assert.equal(dbTrDeb.isExcludedFromSpend, true);
+      assert.equal(dbTrCred.reconciliationStatus, "CONFIRMED_TRANSFER");
+      assert.equal(dbTrCred.isExcludedFromSpend, true);
+
+      assert.equal(dbFullPur.reconciliationStatus, "CONFIRMED_REFUND_LINK");
+      assert.equal(dbFullPur.isExcludedFromSpend, true);
+      assert.equal(dbFullRef.reconciliationStatus, "CONFIRMED_REFUND_LINK");
+      assert.equal(dbFullRef.isExcludedFromSpend, true);
+
+      assert.equal(dbPartPur.reconciliationStatus, "SUGGESTED_REFUND_LINK");
+      assert.equal(dbPartPur.isExcludedFromSpend, false);
+      assert.equal(dbPartRef.reconciliationStatus, "SUGGESTED_REFUND_LINK");
+      assert.equal(dbPartRef.isExcludedFromSpend, false);
+
+      // Verify ReconciliationAuditLog count (2 per created match = 8) & snapshots
+      const auditRows = await prisma.reconciliationAuditLog.findMany({
+        where: { transactionRefId: { in: bulkTxnIds } },
+      });
+      assert.equal(auditRows.length, 8);
+      for (const a of auditRows) {
+        assert.equal(a.userId, bulkUser.userId);
+        assert.equal(a.previousMatchState, null);
+        assert.equal(a.previousTxnStatus, "NONE");
+        assert.equal(a.previousExcluded, false);
+        assert.equal(a.triggeredBy, "auto_reconcile");
+      }
+
+      // Confirm partial refund manually and verify exact Decimal spend summary
+      const partMatch = result.matches.find((m) => m.matchType === "REFUND" && m.status === "SUGGESTED");
+      assert.ok(partMatch);
+      await confirmReconciliationMatch(partMatch.id, { userId: bulkUser.userId });
+
+      const summaryRes = await bulkApi.get(`/api/reconciliation/summary?batchId=${batch.id}`);
+      assert.equal(summaryRes.status, 200);
+      // Gross non-excluded debits: 6860.70 (baseline) + 25.00 (null cur) + 500.00 (dup primary) + 1500.00 (partial purchase) = 8885.70
+      // Partial refund offset: 600.00 -> netSpend: 8285.70
+      assert.equal(summaryRes.body.data.grossSpend, "8885.70");
+      assert.equal(summaryRes.body.data.partialRefundOffset, "600.00");
+      assert.equal(summaryRes.body.data.netSpend, "8285.70");
+      assert.equal(summaryRes.body.data.excludedDuplicateTotal, "500.00");
+      assert.equal(summaryRes.body.data.excludedTransferTotal, "2000.00");
+      assert.equal(summaryRes.body.data.excludedFullRefundDebitTotal, "1200.00");
+
+      // Idempotent second run produces zero new matches and zero duplicate audit rows
+      const rerun = await runReconciliation({ userId: bulkUser.userId, autoConfirm: true });
+      assert.equal(rerun.createdMatches, 0);
+      const auditRowsAfterRerun = await prisma.reconciliationAuditLog.findMany({
+        where: { transactionRefId: { in: bulkTxnIds } },
+      });
+      // 8 from initial run + 2 from manual confirm of partial refund = 10
+      assert.equal(auditRowsAfterRerun.length, 10);
+
+      // Verify other tenant's transaction remained completely untouched
+      const otherTxnAfter = await prisma.transaction.findUnique({ where: { id: otherTxn.id } });
+      assert.equal(otherTxnAfter.dedupeFingerprint, null);
+      assert.equal(otherTxnAfter.reconciliationStatus, "NONE");
+    } finally {
+      await cleanupTestUser(bulkUser?.userId);
+      await cleanupTestUser(otherUser?.userId);
+    }
+  });
+
+  it("rolls back runReconciliation atomically on mid-transaction failure without partial fingerprint, match, or audit writes", async () => {
+    const acct = await prisma.account.create({
+      data: { userId: suiteAuth.userId, name: `Rollback Recon Acct ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "INR" },
+    });
+    createdAccountIds.add(acct.id);
+
+    const s1 = await uploadExtractNormalize(
+      "Date,Description,Amount,Currency,Reference\n2026-12-10,ROLLBACK CAFE,-300.00,INR,RBUTR1",
+      `p7-rb1-${shortTag}.csv`,
+      { accountId: acct.id }
+    );
+    const s2 = await uploadExtractNormalize(
+      "Date,Description,Amount,Currency,Reference\n2026-12-10,ROLLBACK CAFE,-300.00,INR,RBUTR1\n2026-12-11,OTHER ROLLBACK ITEM,-15.00,INR,RBUTR2",
+      `p7-rb2-${shortTag}.csv`,
+      { accountId: acct.id }
+    );
+
+    const txnIds = [...s1.transactions.map((t) => t.id), ...s2.transactions.map((t) => t.id)];
+    const originalTx = prisma.$transaction.bind(prisma);
+    prisma.$transaction = async (fn, opts) => {
+      return originalTx(async (tx) => {
+        const proxiedTx = new Proxy(tx, {
+          get(target, prop) {
+            if (prop === "reconciliationAuditLog") {
+              return {
+                ...target.reconciliationAuditLog,
+                createMany: async () => {
+                  throw new Error("Simulated audit batch failure");
+                },
+              };
+            }
+            const val = target[prop];
+            return typeof val === "function" ? val.bind(target) : val;
+          },
+        });
+        return fn(proxiedTx);
+      }, opts);
+    };
+
+    try {
+      await assert.rejects(
+        () => runReconciliation({ statementIds: [s1.statementId, s2.statementId], userId: suiteAuth.userId }),
+        /Simulated audit batch failure/
+      );
+    } finally {
+      prisma.$transaction = originalTx;
+    }
+
+    // Verify zero partial commits
+    const dbTxns = await prisma.transaction.findMany({ where: { id: { in: txnIds } } });
+    for (const t of dbTxns) {
+      assert.equal(t.dedupeFingerprint, null);
+      assert.equal(t.reconciliationStatus, "NONE");
+      assert.equal(t.isExcludedFromSpend, false);
+    }
+    const matchCount = await prisma.reconciliationMatch.count({
+      where: { OR: [{ primaryTransactionId: { in: txnIds } }, { secondaryTransactionId: { in: txnIds } }] },
+    });
+    const auditCount = await prisma.reconciliationAuditLog.count({
+      where: { transactionRefId: { in: txnIds } },
+    });
+    assert.equal(matchCount, 0);
+    assert.equal(auditCount, 0);
+
+    await prisma.importBatch.deleteMany({ where: { id: { in: [s1.batchId, s2.batchId] } } });
+    createdBatchIds.delete(s1.batchId);
+    createdBatchIds.delete(s2.batchId);
   });
 });

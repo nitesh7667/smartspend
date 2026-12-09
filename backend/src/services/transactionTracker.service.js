@@ -656,5 +656,5 @@ export async function bulkRecategorizeTransactions({
       skippedManualIds,
       skippedRejectedIds,
     };
-  });
+  }, { timeout: 30000 });
 }

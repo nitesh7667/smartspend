@@ -7,6 +7,7 @@ import * as XLSX from "xlsx";
 import app from "../src/app.js";
 import prisma, { disconnectDatabase } from "../src/config/db.js";
 import { env } from "../src/config/env.js";
+import { assignAccountToStatement } from "../src/services/account.service.js";
 import {
   cleanupTestUser,
   createLazyAuthClient,
@@ -615,5 +616,228 @@ describe("Phase 8A: Analytics, Accounts, Transaction Tracker & Exact Export Test
 
     await prisma.importBatch.delete({ where: { id: batchId } });
     createdBatchIds.delete(batchId);
+  });
+
+  it("assigns and overwrites accounts on large statements (> 500 txns) atomically with exact TransactionEditAuditLog snapshots, tenant isolation, and rollback on failure", async () => {
+    const otherUser = await registerTestUser(`acct-iso-${shortTag}`);
+    let bulkBatchId = null;
+
+    try {
+      const acc1 = await prisma.account.create({
+        data: { userId: suiteAuth.userId, name: `Bulk Acct 1 ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "INR" },
+      });
+      const acc2 = await prisma.account.create({
+        data: { userId: suiteAuth.userId, name: `Bulk Acct 2 EUR ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "EUR" },
+      });
+      const otherAcc = await prisma.account.create({
+        data: { userId: otherUser.userId, name: `Other Acct ${shortTag}`, accountType: "BANK_ACCOUNT", currency: "INR" },
+      });
+      createdAccountIds.add(acc1.id);
+      createdAccountIds.add(acc2.id);
+
+      const batch = await prisma.importBatch.create({
+        data: { userId: suiteAuth.userId, label: `Bulk Acct Batch ${shortTag}`, status: "PREVIEW_READY", totalFiles: 1, processedFiles: 1 },
+      });
+      bulkBatchId = batch.id;
+      createdBatchIds.add(batch.id);
+
+      const stmt = await prisma.statement.create({
+        data: {
+          userId: suiteAuth.userId,
+          importBatchId: batch.id,
+          originalFileName: `bulk-acct-${shortTag}.csv`,
+          storedFilePath: `uploads/bulk-acct-${shortTag}.csv`,
+          fileHash: crypto.createHash("sha256").update(`bulk-acct-${runTag}`).digest("hex"),
+          fileSizeBytes: 4096,
+          mimeType: "text/csv",
+          fileFormat: "CSV",
+          statementType: "BANK_STATEMENT",
+          status: "PREVIEW_READY",
+        },
+      });
+
+      // Seed 550 transactions (> CHUNK_SIZE 500) with mixed currencies (INR, USD, null)
+      const totalTxns = 550;
+      const rawRows = [];
+      const txnRows = [];
+      const txnIds = [];
+      for (let i = 1; i <= totalTxns; i += 1) {
+        const rawRowId = crypto.randomUUID();
+        const txnId = crypto.randomUUID();
+        txnIds.push(txnId);
+        createdTxnRefIds.add(txnId);
+        const cur = i % 3 === 0 ? null : i % 2 === 0 ? "USD" : "INR";
+        rawRows.push({
+          id: rawRowId,
+          statementId: stmt.id,
+          rowNumber: i,
+          pageNumber: 1,
+          sheetName: "",
+          rawData: { row: i },
+          rawText: `BULK ROW ${i}`,
+          rowFingerprint: crypto.createHash("sha256").update(`ba-${runTag}-${i}`).digest("hex"),
+          parseStatus: "VALID",
+        });
+        txnRows.push({
+          id: txnId,
+          userId: suiteAuth.userId,
+          accountId: null,
+          statementId: stmt.id,
+          importBatchId: batch.id,
+          rawRowId,
+          transactionDate: new Date("2026-12-01T00:00:00.000Z"),
+          description: `BULK ACCT TXN ${i}`,
+          amount: "100.0000",
+          signedAmount: "-100.0000",
+          currency: cur,
+          direction: "DEBIT",
+          transactionType: "DEBIT",
+          reviewStatus: "STAGING",
+        });
+      }
+      await prisma.rawExtractedRow.createMany({ data: rawRows });
+      await prisma.transaction.createMany({ data: txnRows });
+
+      // 1. Bulk initial assignment (550 txns) within default 5000ms transaction timeout
+      const startedAt = Date.now();
+      const res1 = await assignAccountToStatement(acc1.id, {
+        statementId: stmt.id,
+        userId: suiteAuth.userId,
+      });
+      const elapsed1 = Date.now() - startedAt;
+      assert.ok(elapsed1 < 4500, `Expected bulk account assignment < 4500ms, took ${elapsed1}ms`);
+      assert.equal(res1.updatedTransactionCount, totalTxns);
+      assert.equal(res1.overwrittenTransactionCount, 0);
+      assert.equal(res1.affectedTransactions.length, totalTxns);
+
+      const auditsAfter1 = await prisma.transactionEditAuditLog.findMany({
+        where: { statementRefId: stmt.id },
+      });
+      assert.equal(auditsAfter1.length, totalTxns);
+      for (const a of auditsAfter1) {
+        assert.equal(a.userId, suiteAuth.userId);
+        assert.equal(a.triggeredBy, "account_assignment");
+        assert.deepEqual(a.changes, [
+          { field: "accountId", previousValue: null, newValue: acc1.id },
+        ]);
+      }
+
+      // 2. Bulk overwrite assignment -> acc2 (EUR) leaves all existing currencies untouched
+      const res2 = await assignAccountToStatement(acc2.id, {
+        statementId: stmt.id,
+        overwriteDifferentAccount: true,
+        userId: suiteAuth.userId,
+      });
+      assert.equal(res2.previousStatementAccountId, acc1.id);
+      assert.equal(res2.updatedTransactionCount, totalTxns);
+      assert.equal(res2.overwrittenTransactionCount, totalTxns);
+
+      const dbTxnsAfter2 = await prisma.transaction.findMany({
+        where: { statementId: stmt.id },
+        orderBy: { sourceRow: "asc" },
+      });
+      assert.equal(dbTxnsAfter2.length, totalTxns);
+      assert.ok(dbTxnsAfter2.every((t) => t.accountId === acc2.id));
+      assert.equal(dbTxnsAfter2.filter((t) => t.currency === "INR").length, 183);
+      assert.equal(dbTxnsAfter2.filter((t) => t.currency === "USD").length, 184);
+      assert.equal(dbTxnsAfter2.filter((t) => t.currency === null).length, 183);
+
+      const auditsAfter2 = await prisma.transactionEditAuditLog.findMany({
+        where: { statementRefId: stmt.id, triggeredBy: "account_assignment_overwrite" },
+      });
+      assert.equal(auditsAfter2.length, totalTxns);
+      for (const a of auditsAfter2) {
+        assert.equal(a.userId, suiteAuth.userId);
+        assert.deepEqual(a.changes, [
+          { field: "accountId", previousValue: acc1.id, newValue: acc2.id },
+        ]);
+      }
+
+      // 3. Tenant isolation checks
+      await assert.rejects(
+        () => assignAccountToStatement(otherAcc.id, { statementId: stmt.id, userId: otherUser.userId }),
+        (err) => err.statusCode === 404 && err.code === "STATEMENT_NOT_FOUND"
+      );
+      await assert.rejects(
+        () => assignAccountToStatement(otherAcc.id, { statementId: stmt.id, userId: suiteAuth.userId }),
+        (err) => err.statusCode === 404 && err.code === "ACCOUNT_NOT_FOUND"
+      );
+
+      // 4. Rollback on updateMany affected-row count mismatch (throws and rolls back statement + txns + audits)
+      const rollbackStmt = await prisma.statement.create({
+        data: {
+          userId: suiteAuth.userId,
+          importBatchId: batch.id,
+          originalFileName: `rb-acct-${shortTag}.csv`,
+          storedFilePath: `uploads/rb-acct-${shortTag}.csv`,
+          fileHash: crypto.createHash("sha256").update(`rb-acct-${runTag}`).digest("hex"),
+          fileSizeBytes: 512,
+          mimeType: "text/csv",
+          fileFormat: "CSV",
+          statementType: "BANK_STATEMENT",
+          status: "PREVIEW_READY",
+        },
+      });
+      const rbRaw1 = crypto.randomUUID();
+      const rbRaw2 = crypto.randomUUID();
+      const rbTxn1 = crypto.randomUUID();
+      const rbTxn2 = crypto.randomUUID();
+      createdTxnRefIds.add(rbTxn1);
+      createdTxnRefIds.add(rbTxn2);
+
+      await prisma.rawExtractedRow.createMany({
+        data: [
+          { id: rbRaw1, statementId: rollbackStmt.id, rowNumber: 1, rawData: {}, rowFingerprint: `rb1-${runTag}`, parseStatus: "VALID" },
+          { id: rbRaw2, statementId: rollbackStmt.id, rowNumber: 2, rawData: {}, rowFingerprint: `rb2-${runTag}`, parseStatus: "VALID" },
+        ],
+      });
+      await prisma.transaction.createMany({
+        data: [
+          { id: rbTxn1, userId: suiteAuth.userId, statementId: rollbackStmt.id, importBatchId: batch.id, rawRowId: rbRaw1, description: "RB 1", amount: "10.00", signedAmount: "-10.00", currency: "INR", direction: "DEBIT" },
+          { id: rbTxn2, userId: suiteAuth.userId, statementId: rollbackStmt.id, importBatchId: batch.id, rawRowId: rbRaw2, description: "RB 2", amount: "20.00", signedAmount: "-20.00", currency: "INR", direction: "DEBIT" },
+        ],
+      });
+
+      const originalTx = prisma.$transaction.bind(prisma);
+      prisma.$transaction = async (fn, opts) => {
+        return originalTx(async (tx) => {
+          const proxiedTx = new Proxy(tx, {
+            get(target, prop) {
+              if (prop === "transaction") {
+                return {
+                  ...target.transaction,
+                  updateMany: async () => ({ count: 1 }), // Mismatch vs 2 expected
+                };
+              }
+              const val = target[prop];
+              return typeof val === "function" ? val.bind(target) : val;
+            },
+          });
+          return fn(proxiedTx);
+        }, opts);
+      };
+
+      try {
+        await assert.rejects(
+          () => assignAccountToStatement(acc1.id, { statementId: rollbackStmt.id, userId: suiteAuth.userId }),
+          (err) => err.statusCode === 409 && err.code === "ACCOUNT_ASSIGNMENT_ROW_MISMATCH"
+        );
+      } finally {
+        prisma.$transaction = originalTx;
+      }
+
+      const rbStmtAfter = await prisma.statement.findUnique({ where: { id: rollbackStmt.id } });
+      const rbTxnsAfter = await prisma.transaction.findMany({ where: { statementId: rollbackStmt.id } });
+      const rbAuditsAfter = await prisma.transactionEditAuditLog.count({ where: { statementRefId: rollbackStmt.id } });
+      assert.equal(rbStmtAfter.accountId, null);
+      assert.ok(rbTxnsAfter.every((t) => t.accountId === null));
+      assert.equal(rbAuditsAfter, 0);
+    } finally {
+      if (bulkBatchId) {
+        await prisma.importBatch.delete({ where: { id: bulkBatchId } }).catch(() => {});
+        createdBatchIds.delete(bulkBatchId);
+      }
+      await cleanupTestUser(otherUser?.userId);
+    }
   });
 });

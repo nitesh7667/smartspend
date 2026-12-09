@@ -39,6 +39,16 @@ app.use(cookieParser());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+
+app.get("/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    message: "SmartSpend API is running",
+  });
+});
+
 // Health Check API (verifies both Express API and PostgreSQL connectivity)
 app.get("/api/health", async (_req, res) => {
   const dbHealth = await checkDatabaseHealth();

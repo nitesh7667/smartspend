@@ -258,7 +258,7 @@ export async function categorizeStatement(
       changes: previewChanges,
       transactions: updatedTransactions,
     };
-  });
+  }, { timeout: 30000 });
 }
 
 /**

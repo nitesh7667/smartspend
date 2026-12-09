@@ -10,6 +10,85 @@ import {
 } from "./reconciliationEngine.js";
 
 const MAX_LOCK_RETRIES = 3;
+const BULK_BATCH_SIZE = 500;
+
+async function bulkUpdateDedupeFingerprints(tx, updates, tenantUserId) {
+  for (let i = 0; i < updates.length; i += BULK_BATCH_SIZE) {
+    const chunk = updates.slice(i, i + BULK_BATCH_SIZE);
+    const ids = chunk.map((u) => u.id);
+    const fps = chunk.map((u) => u.dedupeFingerprint);
+
+    const updatedCount = await tx.$executeRaw`
+      UPDATE "transactions" AS t
+      SET "dedupeFingerprint" = v.fp::varchar(64),
+          "updatedAt" = NOW()
+      FROM unnest(${ids}::uuid[], ${fps}::text[]) AS v(id, fp)
+      WHERE t."id" = v.id
+        AND t."userId" = ${tenantUserId}::uuid
+    `;
+
+    if (Number(updatedCount) !== chunk.length) {
+      throw new AppError(
+        409,
+        "RECONCILIATION_CONCURRENCY_CONFLICT",
+        `Expected ${chunk.length} transaction fingerprint updates, but updated ${updatedCount}.`
+      );
+    }
+  }
+}
+
+async function bulkUpdateTransactionReconciliationSummaries(tx, updates, tenantUserId) {
+  for (let i = 0; i < updates.length; i += BULK_BATCH_SIZE) {
+    const chunk = updates.slice(i, i + BULK_BATCH_SIZE);
+    const ids = chunk.map((u) => u.id);
+    const statuses = chunk.map((u) => u.reconciliationStatus);
+    const scores = chunk.map((u) =>
+      u.reconciliationScore !== null && u.reconciliationScore !== undefined
+        ? toDecimal(u.reconciliationScore).toFixed(2)
+        : null
+    );
+    const reasons = chunk.map((u) => u.reconciliationReason ?? null);
+    const excludedFlags = chunk.map((u) => Boolean(u.isExcludedFromSpend));
+    const exclusionReasons = chunk.map((u) => u.exclusionReason ?? null);
+
+    const updatedCount = await tx.$executeRaw`
+      UPDATE "transactions" AS t
+      SET "reconciliationStatus" = v.status::"ReconciliationStatus",
+          "reconciliationScore" = v.score::decimal(3, 2),
+          "reconciliationReason" = v.reason,
+          "isExcludedFromSpend" = v.excluded,
+          "exclusionReason" = v.excl_reason,
+          "updatedAt" = NOW()
+      FROM unnest(
+        ${ids}::uuid[],
+        ${statuses}::text[],
+        ${scores}::text[],
+        ${reasons}::text[],
+        ${excludedFlags}::boolean[],
+        ${exclusionReasons}::text[]
+      ) AS v(id, status, score, reason, excluded, excl_reason)
+      WHERE t."id" = v.id
+        AND t."userId" = ${tenantUserId}::uuid
+    `;
+
+    if (Number(updatedCount) !== chunk.length) {
+      throw new AppError(
+        409,
+        "RECONCILIATION_CONCURRENCY_CONFLICT",
+        `Expected ${chunk.length} transaction reconciliation updates, but updated ${updatedCount}.`
+      );
+    }
+  }
+}
+
+async function bulkCreateReconciliationAuditLogs(tx, auditRows) {
+  for (let i = 0; i < auditRows.length; i += BULK_BATCH_SIZE) {
+    const chunk = auditRows.slice(i, i + BULK_BATCH_SIZE);
+    await tx.reconciliationAuditLog.createMany({
+      data: chunk,
+    });
+  }
+}
 
 class LockSetExpandedError extends Error {
   constructor(nextStatementIds, nextTransactionIds) {
@@ -494,17 +573,18 @@ export async function runReconciliation({
       // Ensure lock closure before writing anything
       ensureClosure(liveStatementIds, [...neededTxnIds]);
 
-      // Populate base dedupeFingerprint cleanly if not dryRun
+      // Populate base dedupeFingerprint cleanly in chunked bulk updates if not dryRun
       if (!dryRun) {
+        const fingerprintUpdates = [];
         for (const t of eligibleTxns) {
           const fp = computeDedupeFingerprint(t);
           if (t.dedupeFingerprint !== fp) {
-            await tx.transaction.update({
-              where: { id: t.id },
-              data: { dedupeFingerprint: fp },
-            });
+            fingerprintUpdates.push({ id: t.id, dedupeFingerprint: fp });
             t.dedupeFingerprint = fp;
           }
+        }
+        if (fingerprintUpdates.length > 0) {
+          await bulkUpdateDedupeFingerprints(tx, fingerprintUpdates, tenantUserId);
         }
       }
 
@@ -524,6 +604,18 @@ export async function runReconciliation({
       // Track live confirmed pool inside transaction so sequential proposals validate live capacities
       const liveConfirmed = existingMatches.filter((m) => m.status === "CONFIRMED");
 
+      // Track per-transaction authoritative matches in memory so each touched transaction is recomputed once
+      const matchesByTxnId = new Map();
+      const registerMatchInMap = (match) => {
+        for (const tid of [match.primaryTransactionId, match.secondaryTransactionId]) {
+          if (!matchesByTxnId.has(tid)) matchesByTxnId.set(tid, new Map());
+          matchesByTxnId.get(tid).set(match.id, match);
+        }
+      };
+      for (const m of existingMatches) {
+        registerMatchInMap(m);
+      }
+
       const stats = {
         dryRun,
         autoConfirm,
@@ -536,16 +628,20 @@ export async function runReconciliation({
         skippedConflictsCount: 0,
       };
 
-      const touchedTxnIds = new Set();
-      const recordedMatches = [];
+      const recordedMatches = new Array(proposals.length);
+      const matchesToCreate = [];
+      const pendingMatchUpdates = [];
+      const pendingTransitions = [];
+      const now = new Date();
 
-      for (const p of proposals) {
+      for (let i = 0; i < proposals.length; i += 1) {
+        const p = proposals[i];
         const key = `${p.primaryTransaction.id}|${p.secondaryTransaction.id}|${p.matchType}`;
         const existing = existingByKey.get(key);
 
         if (existing?.status === "DISMISSED" || existing?.status === "CONFIRMED") {
           if (existing.status === "DISMISSED") stats.skippedDismissedCount += 1;
-          recordedMatches.push(existing);
+          recordedMatches[i] = existing;
           continue;
         }
 
@@ -573,7 +669,7 @@ export async function runReconciliation({
         }
 
         if (dryRun) {
-          recordedMatches.push({
+          recordedMatches[i] = {
             matchType: p.matchType,
             status: desiredState,
             primaryTransactionId: p.primaryTransaction.id,
@@ -582,37 +678,60 @@ export async function runReconciliation({
             currency: p.currency,
             confidence: p.confidence,
             reason: p.reason,
-          });
+          };
           if (desiredState === "CONFIRMED") stats.autoConfirmedCount += 1;
           else stats.suggestedCount += 1;
           continue;
         }
 
-        let savedMatch;
         if (!existing) {
-          savedMatch = await tx.reconciliationMatch.create({
-            data: {
-              userId: tenantUserId,
+          const matchData = {
+            userId: tenantUserId,
+            matchType: p.matchType,
+            status: desiredState,
+            primaryTransactionId: p.primaryTransaction.id,
+            secondaryTransactionId: p.secondaryTransaction.id,
+            matchedAmount: p.matchedAmount,
+            currency: p.currency,
+            confidence: p.confidence,
+            reason: p.reason,
+            metadata: p.metadata || null,
+            resolvedBy: desiredState === "CONFIRMED" ? "auto" : null,
+            resolvedAt: desiredState === "CONFIRMED" ? now : null,
+          };
+
+          // Synthetic token for liveConfirmed allocation tracking before bulk insert returns real DB rows
+          const pendingSlot = {
+            resultIndex: i,
+            data: matchData,
+            previousMatchState: null,
+          };
+          matchesToCreate.push(pendingSlot);
+
+          if (desiredState === "CONFIRMED") {
+            stats.autoConfirmedCount += 1;
+            liveConfirmed.push({
+              id: `pending-${i}`,
               matchType: p.matchType,
-              status: desiredState,
+              status: "CONFIRMED",
               primaryTransactionId: p.primaryTransaction.id,
               secondaryTransactionId: p.secondaryTransaction.id,
               matchedAmount: p.matchedAmount,
-              currency: p.currency,
-              confidence: p.confidence,
-              reason: p.reason,
-              metadata: p.metadata || null,
-              resolvedBy: desiredState === "CONFIRMED" ? "auto" : null,
-              resolvedAt: desiredState === "CONFIRMED" ? new Date() : null,
-            },
-          });
-          stats.createdMatches += 1;
+            });
+          } else {
+            stats.suggestedCount += 1;
+          }
         } else {
           const scoreChanged =
             toDecimal(existing.confidence).toFixed(2) !== toDecimal(p.confidence).toFixed(2);
-          if (existing.status !== desiredState || scoreChanged || existing.reason !== p.reason) {
-            savedMatch = await tx.reconciliationMatch.update({
-              where: { id: existing.id },
+          const needsUpdate =
+            existing.status !== desiredState || scoreChanged || existing.reason !== p.reason;
+
+          if (needsUpdate) {
+            pendingMatchUpdates.push({
+              resultIndex: i,
+              existing,
+              desiredState,
               data: {
                 status: desiredState,
                 matchedAmount: p.matchedAmount,
@@ -620,49 +739,199 @@ export async function runReconciliation({
                 reason: p.reason,
                 metadata: p.metadata || null,
                 resolvedBy: desiredState === "CONFIRMED" ? "auto" : existing.resolvedBy,
-                resolvedAt: desiredState === "CONFIRMED" ? new Date() : existing.resolvedAt,
+                resolvedAt: desiredState === "CONFIRMED" ? now : existing.resolvedAt,
               },
             });
           } else {
-            savedMatch = existing;
+            recordedMatches[i] = existing;
           }
-        }
 
-        if (desiredState === "CONFIRMED") {
-          stats.autoConfirmedCount += 1;
-          liveConfirmed.push(savedMatch);
-        } else {
-          stats.suggestedCount += 1;
-        }
-
-        recordedMatches.push(savedMatch);
-        touchedTxnIds.add(p.primaryTransaction.id);
-        touchedTxnIds.add(p.secondaryTransaction.id);
-
-        if (!existing || existing.status !== desiredState) {
-          const counterpartMap = new Map([
-            [p.primaryTransaction.id, p.secondaryTransaction.id],
-            [p.secondaryTransaction.id, p.primaryTransaction.id],
-          ]);
-          await recomputeAndAuditTransactions(
-            tx,
-            [p.primaryTransaction.id, p.secondaryTransaction.id],
-            {
-              matchId: savedMatch.id,
-              matchType: savedMatch.matchType,
-              previousMatchState: existing?.status || null,
-              newMatchState: savedMatch.status,
-              matchedAmount: savedMatch.matchedAmount,
-              confidence: savedMatch.confidence,
-              reason: savedMatch.reason,
-              triggeredBy: "auto_reconcile",
-              counterpartMap,
-            }
-          );
+          if (desiredState === "CONFIRMED") {
+            stats.autoConfirmedCount += 1;
+            liveConfirmed.push({
+              ...existing,
+              status: "CONFIRMED",
+              matchedAmount: p.matchedAmount,
+            });
+          } else {
+            stats.suggestedCount += 1;
+          }
         }
       }
 
-      return { ...stats, matches: recordedMatches };
+      if (dryRun) {
+        return { ...stats, matches: recordedMatches.filter(Boolean) };
+      }
+
+      // Batch-insert new ReconciliationMatch records in chunks and preserve proposal order
+      for (let i = 0; i < matchesToCreate.length; i += BULK_BATCH_SIZE) {
+        const chunk = matchesToCreate.slice(i, i + BULK_BATCH_SIZE);
+        const createdRows = await tx.reconciliationMatch.createManyAndReturn({
+          data: chunk.map((slot) => slot.data),
+        });
+        stats.createdMatches += createdRows.length;
+
+        for (let j = 0; j < createdRows.length; j += 1) {
+          const savedMatch = createdRows[j];
+          const slot = chunk[j];
+          recordedMatches[slot.resultIndex] = savedMatch;
+          registerMatchInMap(savedMatch);
+          pendingTransitions.push({
+            match: savedMatch,
+            previousMatchState: slot.previousMatchState,
+            newMatchState: savedMatch.status,
+          });
+        }
+      }
+
+      // Apply updates to existing matches whose status/confidence/reason changed
+      for (const upd of pendingMatchUpdates) {
+        const savedMatch = await tx.reconciliationMatch.update({
+          where: { id: upd.existing.id },
+          data: upd.data,
+        });
+        recordedMatches[upd.resultIndex] = savedMatch;
+        registerMatchInMap(savedMatch);
+        if (upd.existing.status !== upd.desiredState) {
+          pendingTransitions.push({
+            match: savedMatch,
+            previousMatchState: upd.existing.status,
+            newMatchState: savedMatch.status,
+          });
+        }
+      }
+
+      if (pendingTransitions.length > 0) {
+        // Count how many transitions touch each transaction in this run
+        const transitionCountByTxn = new Map();
+        for (const tr of pendingTransitions) {
+          for (const tid of [tr.match.primaryTransactionId, tr.match.secondaryTransactionId]) {
+            transitionCountByTxn.set(tid, (transitionCountByTxn.get(tid) || 0) + 1);
+          }
+        }
+
+        // 1. Recompute each unique touched transaction ONCE from its final authoritative matches
+        const touchedTxnIds = [...transitionCountByTxn.keys()].sort();
+        const finalDerivedByTxn = new Map();
+        const summaryUpdates = [];
+
+        for (const txnId of touchedTxnIds) {
+          const txn = txnById.get(txnId);
+          if (!txn) continue;
+
+          const relevantMatches = [...(matchesByTxnId.get(txnId)?.values() || [])].sort((a, b) =>
+            String(a.id).localeCompare(String(b.id))
+          );
+          const derived = deriveTransactionSummaryState(txn, relevantMatches);
+          finalDerivedByTxn.set(txnId, derived);
+
+          const prevScore = txn.reconciliationScore
+            ? toDecimal(txn.reconciliationScore).toFixed(2)
+            : null;
+          const nextScore = derived.reconciliationScore
+            ? toDecimal(derived.reconciliationScore).toFixed(2)
+            : null;
+
+          const summaryChanged =
+            txn.reconciliationStatus !== derived.reconciliationStatus ||
+            txn.isExcludedFromSpend !== derived.isExcludedFromSpend ||
+            txn.exclusionReason !== derived.exclusionReason ||
+            txn.reconciliationReason !== derived.reconciliationReason ||
+            prevScore !== nextScore;
+
+          if (summaryChanged) {
+            summaryUpdates.push({
+              id: txn.id,
+              reconciliationStatus: derived.reconciliationStatus,
+              reconciliationScore: derived.reconciliationScore,
+              reconciliationReason: derived.reconciliationReason,
+              isExcludedFromSpend: derived.isExcludedFromSpend,
+              exclusionReason: derived.exclusionReason,
+            });
+          }
+        }
+
+        if (summaryUpdates.length > 0) {
+          await bulkUpdateTransactionReconciliationSummaries(tx, summaryUpdates, tenantUserId);
+        }
+
+        // 2. Build exact ReconciliationAuditLog rows and batch-insert them
+        // For transactions touched by multiple transitions in one run, step progressive matches in memory
+        // so intermediate audit snapshots remain identical to sequential recomputation with zero extra DB queries.
+        const progressiveStateByTxn = new Map();
+        const auditRowsToCreate = [];
+
+        for (const tr of pendingTransitions) {
+          const m = tr.match;
+          const pairs = [
+            [m.primaryTransactionId, m.secondaryTransactionId],
+            [m.secondaryTransactionId, m.primaryTransactionId],
+          ];
+
+          for (const [txnId, relatedId] of pairs) {
+            const txn = txnById.get(txnId);
+            if (!txn) continue;
+
+            const multiCount = transitionCountByTxn.get(txnId) || 1;
+            let prevStatus;
+            let prevExcluded;
+            let nextDerived;
+
+            if (multiCount === 1) {
+              prevStatus = txn.reconciliationStatus;
+              prevExcluded = txn.isExcludedFromSpend;
+              nextDerived = finalDerivedByTxn.get(txnId);
+            } else {
+              if (!progressiveStateByTxn.has(txnId)) {
+                const baselineMatches = existingMatches.filter(
+                  (em) => em.primaryTransactionId === txnId || em.secondaryTransactionId === txnId
+                );
+                progressiveStateByTxn.set(txnId, {
+                  status: txn.reconciliationStatus,
+                  excluded: txn.isExcludedFromSpend,
+                  matches: new Map(baselineMatches.map((em) => [em.id, em])),
+                });
+              }
+              const prog = progressiveStateByTxn.get(txnId);
+              prevStatus = prog.status;
+              prevExcluded = prog.excluded;
+              prog.matches.set(m.id, m);
+              nextDerived = deriveTransactionSummaryState(txn, [...prog.matches.values()]);
+              prog.status = nextDerived.reconciliationStatus;
+              prog.excluded = nextDerived.isExcludedFromSpend;
+            }
+
+            auditRowsToCreate.push({
+              userId: txn.userId,
+              matchId: m.id,
+              matchRefId: m.id,
+              transactionId: txn.id,
+              transactionRefId: txn.id,
+              relatedTransactionId: relatedId,
+              relatedTransactionRefId: relatedId,
+              statementId: txn.statementId,
+              statementRefId: txn.statementId,
+              matchType: m.matchType,
+              previousMatchState: tr.previousMatchState,
+              newMatchState: tr.newMatchState,
+              previousTxnStatus: prevStatus,
+              newTxnStatus: nextDerived.reconciliationStatus,
+              previousExcluded: prevExcluded,
+              newExcluded: nextDerived.isExcludedFromSpend,
+              matchedAmount: m.matchedAmount ? toDecimal(m.matchedAmount) : toDecimal(txn.amount),
+              confidence: m.confidence ? toDecimal(m.confidence) : nextDerived.reconciliationScore,
+              reason: m.reason || nextDerived.reconciliationReason,
+              triggeredBy: "auto_reconcile",
+            });
+          }
+        }
+
+        if (auditRowsToCreate.length > 0) {
+          await bulkCreateReconciliationAuditLogs(tx, auditRowsToCreate);
+        }
+      }
+
+      return { ...stats, matches: recordedMatches.filter(Boolean) };
     }
   );
 }

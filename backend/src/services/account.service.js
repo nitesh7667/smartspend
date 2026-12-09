@@ -176,7 +176,9 @@ export async function assignAccountToStatement(
       data: { accountId },
     });
 
+    const transactionsToUpdate = [];
     const affectedTransactions = [];
+    const auditLogsToCreate = [];
     let overwrittenTransactionCount = 0;
 
     for (const t of lockedTxns) {
@@ -187,32 +189,26 @@ export async function assignAccountToStatement(
         overwrittenTransactionCount += 1;
       }
 
-      await tx.transaction.update({
-        where: { id: t.id },
-        data: { accountId },
-      });
-
-      await tx.transactionEditAuditLog.create({
-        data: {
-          userId: tenantUserId,
-          transactionId: t.id,
-          transactionRefId: t.id,
-          statementId,
-          statementRefId: statementId,
-          changes: [
-            {
-              field: "accountId",
-              previousValue: t.accountId,
-              newValue: accountId,
-            },
-          ],
-          reason: wasDifferentExplicit
-            ? "Explicit statement account assignment overwrite"
-            : "Statement account assignment",
-          triggeredBy: wasDifferentExplicit
-            ? "account_assignment_overwrite"
-            : "account_assignment",
-        },
+      transactionsToUpdate.push(t.id);
+      auditLogsToCreate.push({
+        userId: tenantUserId,
+        transactionId: t.id,
+        transactionRefId: t.id,
+        statementId,
+        statementRefId: statementId,
+        changes: [
+          {
+            field: "accountId",
+            previousValue: t.accountId,
+            newValue: accountId,
+          },
+        ],
+        reason: wasDifferentExplicit
+          ? "Explicit statement account assignment overwrite"
+          : "Statement account assignment",
+        triggeredBy: wasDifferentExplicit
+          ? "account_assignment_overwrite"
+          : "account_assignment",
       });
 
       affectedTransactions.push({
@@ -220,6 +216,48 @@ export async function assignAccountToStatement(
         previousAccountId: t.accountId,
         newAccountId: accountId,
       });
+    }
+
+    if (transactionsToUpdate.length > 0) {
+      const CHUNK_SIZE = 500;
+      let totalUpdatedCount = 0;
+
+      for (let i = 0; i < transactionsToUpdate.length; i += CHUNK_SIZE) {
+        const idChunk = transactionsToUpdate.slice(i, i + CHUNK_SIZE);
+        const updateResult = await tx.transaction.updateMany({
+          where: {
+            id: { in: idChunk },
+            statementId,
+            userId: tenantUserId,
+          },
+          data: { accountId },
+        });
+
+        if (updateResult.count !== idChunk.length) {
+          throw new AppError(
+            409,
+            "ACCOUNT_ASSIGNMENT_ROW_MISMATCH",
+            `Expected ${idChunk.length} transaction updates during account assignment, but updated ${updateResult.count}.`
+          );
+        }
+
+        totalUpdatedCount += updateResult.count;
+      }
+
+      if (totalUpdatedCount !== transactionsToUpdate.length) {
+        throw new AppError(
+          409,
+          "ACCOUNT_ASSIGNMENT_ROW_MISMATCH",
+          `Expected ${transactionsToUpdate.length} total transaction updates during account assignment, but updated ${totalUpdatedCount}.`
+        );
+      }
+
+      for (let i = 0; i < auditLogsToCreate.length; i += CHUNK_SIZE) {
+        const auditChunk = auditLogsToCreate.slice(i, i + CHUNK_SIZE);
+        await tx.transactionEditAuditLog.createMany({
+          data: auditChunk,
+        });
+      }
     }
 
     return {
